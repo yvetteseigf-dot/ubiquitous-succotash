@@ -1,3 +1,4 @@
+
 name: Build Phantom Client
 
 on:
@@ -7,9 +8,13 @@ on:
       - main
       - master
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       # Checkout repository
@@ -23,17 +28,20 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      # Gradle 9.2.1
+      # Gradle 9.2.1 + caching
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.2.1'
+          cache-cleanup: on-success
 
       # Extract project ZIP
       - name: Extract project ZIP
         shell: bash
         run: |
-          ZIP=$(find . -maxdepth 1 -type f -name '*.zip' | head -n 1)
+          set -euo pipefail
+
+          ZIP=$(find . -maxdepth 1 -type f -iname '*.zip' | head -n 1)
 
           if [ -z "$ZIP" ]; then
             echo "ERROR: No project ZIP found!"
@@ -50,6 +58,8 @@ jobs:
         id: project
         shell: bash
         run: |
+          set -euo pipefail
+
           SETTINGS=$(find extracted -type f \
             \( -name settings.gradle -o -name settings.gradle.kts \) \
             -print -quit)
@@ -71,38 +81,70 @@ jobs:
           fi
 
           PROJECT_DIR=$(realpath "$PROJECT_DIR")
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
           echo "Gradle project: $PROJECT_DIR"
+
+      # Configure Maven Central mirror
+      - name: Configure Maven mirror
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT="${{ steps.project.outputs.dir }}"
+          MIRROR="https://maven-central-eu.storage-download.googleapis.com/maven2/"
+
+          SETTINGS="$PROJECT/settings.gradle"
+          SETTINGS_KTS="$PROJECT/settings.gradle.kts"
+
+          if [ -f "$SETTINGS" ]; then
+            if ! grep -q "$MIRROR" "$SETTINGS"; then
+              sed -i "/pluginManagement[[:space:]]*{/a\\    repositories { maven { url = uri('$MIRROR') } }" "$SETTINGS"
+            fi
+          elif [ -f "$SETTINGS_KTS" ]; then
+            if ! grep -q "$MIRROR" "$SETTINGS_KTS"; then
+              sed -i "/pluginManagement[[:space:]]*{/a\\    repositories { maven { url = uri('$MIRROR') } }" "$SETTINGS_KTS"
+            fi
+          fi
+
+          echo "Maven mirror configured where possible."
+          echo "Project repositories should also include the mirror."
 
       # Build with retry
       - name: Build Phantom Client
         shell: bash
         run: |
+          set -euo pipefail
+
           PROJECT="${{ steps.project.outputs.dir }}"
 
-          for attempt in 1 2 3 4; do
-            echo "Build attempt $attempt of 4"
+          for attempt in 1 2 3; do
+            echo "Build attempt $attempt of 3"
 
-            if gradle -p "$PROJECT" clean build --no-daemon; then
+            if gradle -p "$PROJECT" clean build \
+              --no-daemon \
+              --stacktrace \
+              --refresh-dependencies; then
               echo "Build successful!"
               exit 0
             fi
 
-            if [ "$attempt" -lt 4 ]; then
-              WAIT=$((attempt * 30))
+            if [ "$attempt" -lt 3 ]; then
+              WAIT=$((attempt * 45))
               echo "Build failed. Waiting ${WAIT} seconds..."
               sleep "$WAIT"
             fi
           done
 
-          echo "Build failed after 4 attempts."
+          echo "Build failed after 3 attempts."
           exit 1
 
       # Find final JAR
       - name: Find built JAR
         shell: bash
         run: |
+          set -euo pipefail
+
           PROJECT="${{ steps.project.outputs.dir }}"
 
           JAR=$(find "$PROJECT/build/libs" \
@@ -127,9 +169,13 @@ jobs:
 
       # Verify JAR
       - name: Verify JAR
+        shell: bash
         run: |
+          set -euo pipefail
+
           test -s output/phantom-client-1.21.11.jar
           jar tf output/phantom-client-1.21.11.jar > /dev/null
+
           echo "JAR verification successful."
 
       # Upload artifact
